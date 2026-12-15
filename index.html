@@ -152,6 +152,9 @@ svg.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.9;stro
 #saveState{display:inline-flex;align-items:center;gap:6px}
 #saveState::before{content:"";width:7px;height:7px;border-radius:50%;background:#f59e0b}
 #saveState.ok::before{background:var(--ok)}
+#fileState{color:var(--ok)!important}#fileState.warn{color:#b45309!important;background:#fff4e0!important}
+.banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 auto 18px;max-width:210mm;padding:12px 16px;border-radius:14px;background:var(--panel);box-shadow:var(--sh1);font-size:13.5px}
+.banner b{flex:1;min-width:200px;font-weight:600}
 @media (max-width:520px){#stats{display:none}}
 .welcome{max-width:440px;margin:12vh auto;text-align:center;color:var(--mute)}
 .welcome h3{font-size:30px;margin:14px 0 6px;color:var(--ink)}
@@ -330,6 +333,7 @@ ul.checklist>li[data-checked=true]::before{background:#4361ee url("data:image/sv
     <div class="status">
       <span id="saveState" class="ok">Saved</span>
       <span id="stats"></span>
+      <button id="fileState" hidden title="Auto-save file"></button>
       <span class="grow"></span>
       <button id="btnLayout" title="Switch between A4 pages and a continuous mobile view">A4 pages</button>
       <select id="zoom" aria-label="Zoom"><option value="fit">Fit width</option><option>50</option><option>75</option><option>90</option><option selected>100</option><option>125</option><option>150</option></select>
@@ -416,15 +420,76 @@ const COLORS = ['#4361ee','#ff6b57','#12b886','#f59f00','#7950f2','#e64980','#15
 const KEY = 'webnotes:data:v1';
 let S;
 function blank() { return { v: 1, settings: { appName: 'WebNotes', theme: 'light', look: 2, shareBase: '', lastBackup: 0, since: Date.now(), layout: '', zoom: '' }, courses: [], notes: [], trash: [], ui: { courseId: null, noteId: null, sort: 'updated' } }; }
-function load() {
-  try { const raw = localStorage.getItem(KEY); if (raw) { const d = JSON.parse(raw); const b = blank(); d.settings = { ...b.settings, ...(d.settings || {}) }; d.ui = { ...b.ui, ...(d.ui || {}) }; d.trash ||= []; d.courses ||= []; if (d.settings.look !== 2) { d.settings.look = 2; d.settings.theme = 'light'; } d.notes ||= []; return d; } } catch (e) { console.warn(e); }
-  return null;
+function normalize(d) { const b = blank(); d.settings = { ...b.settings, ...(d.settings || {}) }; d.ui = { ...b.ui, ...(d.ui || {}) }; d.trash ||= []; d.courses ||= []; if (d.settings.look !== 2) { d.settings.look = 2; d.settings.theme = 'light'; } d.notes ||= []; return d; }
+const parseData = raw => { try { const d = JSON.parse(raw); return d && Array.isArray(d.notes) ? normalize(d) : null; } catch { return null; } };
+/* IndexedDB: a second copy of everything, plus the auto-save file handle */
+const idb = (() => {
+  let dbp;
+  const open = () => dbp ||= new Promise((res, rej) => { const r = indexedDB.open('webnotes', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  const run = async (mode, fn) => { const db = await open(); return new Promise((res, rej) => { const t = db.transaction('kv', mode); const q = fn(t.objectStore('kv')); t.oncomplete = () => res(q?.result); t.onerror = t.onabort = () => rej(t.error); }); };
+  return { get: k => run('readonly', st => st.get(k)).catch(() => undefined), set: (k, v) => run('readwrite', st => st.put(v, k)).catch(e => console.warn('idb', e)), del: k => run('readwrite', st => st.delete(k)).catch(() => { }) };
+})();
+let lastSavedAt = 0, mirrorT, fileT;
+async function loadAll() {
+  let raw = null; try { raw = localStorage.getItem(KEY); } catch { }
+  let d = raw && parseData(raw);
+  if (raw && !d) { try { localStorage.setItem(KEY + ':unreadable-' + Date.now(), raw); } catch { } }   // never overwrite data we couldn't read
+  const copy = await idb.get('data');
+  const c = copy && parseData(copy.json);
+  if (!d && c) { d = c; setTimeout(() => toast('Your notes were restored from the browser\'s backup copy.', 'ok', 5000), 800); }
+  else if (d && c && (copy.savedAt || 0) > (d.savedAt || 0) + 2000) d = c;   // the mirror is newer
+  return d;
 }
 function persist() {
-  try { localStorage.setItem(KEY, JSON.stringify(S)); return true; }
-  catch (e) { toast('Could not save: browser storage is full. Remove large images or export a backup.', 'err', 6000); return false; }
+  S.savedAt = lastSavedAt = Date.now();
+  const json = JSON.stringify(S);
+  let ok = true;
+  try { localStorage.setItem(KEY, json); }
+  catch (e) { ok = false; toast('Browser storage is full – your notes are kept in the larger backup store, but please remove big images or export a backup.', 'err', 7000); }
+  clearTimeout(mirrorT); mirrorT = setTimeout(() => idb.set('data', { json: JSON.stringify(S), savedAt: S.savedAt }), ok ? 600 : 0);
+  clearTimeout(fileT); fileT = setTimeout(writeAutoFile, 2500);
+  askPersistOnce();
+  return true;
+}
+let askedPersist = false;
+function askPersistOnce() { if (askedPersist || !navigator.storage?.persist) return; askedPersist = true; navigator.storage.persisted().then(p => p || navigator.storage.persist()).catch(() => { }); }
+
+/* Auto-save file (Chrome / Edge on a computer): a real file on disk that is updated after every change */
+const canFile = !!window.showSaveFilePicker && !inFrame;
+let fileHandle = null, fileState = 'off';   // off | ok | needs-permission | error
+async function initAutoFile() {
+  if (!canFile) return; fileHandle = await idb.get('fileHandle'); if (!fileHandle) return setFileState('off');
+  try { setFileState((await fileHandle.queryPermission({ mode: 'readwrite' })) === 'granted' ? 'ok' : 'needs-permission'); } catch { setFileState('error'); }
+}
+async function chooseAutoFile() {
+  try {
+    const h = await showSaveFilePicker({ suggestedName: 'webnotes-autosave.json', types: [{ description: 'WebNotes backup', accept: { 'application/json': ['.json'] } }] });
+    fileHandle = h; await idb.set('fileHandle', h); setFileState('ok'); await writeAutoFile(true); toast('Auto-save file connected – every change is now also saved to it', 'ok', 5000);
+  } catch (e) { if (e.name !== 'AbortError') toast('Could not use that file', 'err'); }
+}
+async function reconnectAutoFile() {
+  if (!fileHandle) return chooseAutoFile();
+  try { const p = await fileHandle.requestPermission({ mode: 'readwrite' }); if (p === 'granted') { setFileState('ok'); await writeAutoFile(true); toast('Auto-save file reconnected', 'ok'); } } catch { setFileState('error'); }
+}
+async function disconnectAutoFile() { fileHandle = null; await idb.del('fileHandle'); setFileState('off'); }
+async function writeAutoFile(force) {
+  if (!fileHandle || (fileState !== 'ok' && !force)) return;
+  try { const w = await fileHandle.createWritable(); await w.write(JSON.stringify({ ...backupObj(), autosave: true }, null, 1)); await w.close(); S.settings.lastBackup = Date.now(); try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { } setFileState('ok'); }
+  catch (e) { console.warn(e); setFileState(e.name === 'NotAllowedError' ? 'needs-permission' : 'error'); }
+}
+async function restoreFromAutoFile() {
+  if (!fileHandle) return;
+  try { if ((await fileHandle.queryPermission({ mode: 'read' })) !== 'granted' && (await fileHandle.requestPermission({ mode: 'read' })) !== 'granted') return; const d = JSON.parse(await (await fileHandle.getFile()).text()); const r = importData(d, 'merge'); toast(`Restored from auto-save file: ${r.added} new, ${r.updated} updated`, 'ok', 5000); }
+  catch { toast('Could not read the auto-save file', 'err'); }
+}
+function setFileState(st) {
+  fileState = st; const b = $('#fileState'); if (!b) return;
+  b.hidden = st === 'off';
+  b.textContent = st === 'ok' ? 'Auto-saving to file' : st === 'needs-permission' ? 'Reconnect auto-save file' : 'Auto-save file error';
+  b.classList.toggle('warn', st !== 'ok');
 }
 const storageBytes = () => { try { return (localStorage.getItem(KEY) || '').length * 2; } catch { return 0; } };
+let freshStart = false;
 
 /* ============ sample content ============ */
 function seed() {
@@ -882,12 +947,16 @@ function commitEditor() {
   n.updated = Date.now(); const c = course(n.courseId); if (c) c.updated = n.updated;
   if (persist()) setSaved(true);
 }
-function markDirty() { dirty = true; setSaved(false); clearTimeout(saveT); saveT = setTimeout(() => { commitEditor(); renderNotesLight(); }, 700); }
+function markDirty() { dirty = true; setSaved(false); clearTimeout(saveT); saveT = setTimeout(() => { commitEditor(); renderNotesLight(); }, 350); }
 function setSaved(ok) { const s = $('#saveState'); s.textContent = ok ? 'Saved' : 'Saving…'; s.classList.toggle('ok', ok); }
 function renderNotesLight() { const n = curNote(); const el = n && $(`.note[data-id="${n.id}"]`); if (el) { $('b', el).textContent = n.title; const p = $('p', el); if (p) p.textContent = preview(n); $('small', el).textContent = 'just now'; } }
 titleIn.oninput = markDirty; tagsIn.onchange = () => { markDirty(); commitEditor(); renderNotes(); };
-addEventListener('beforeunload', commitEditor);
-document.addEventListener('visibilitychange', () => { if (document.hidden) commitEditor(); });
+const flushAll = () => { commitEditor(); if (S) { clearTimeout(mirrorT); idb.set('data', { json: JSON.stringify(S), savedAt: S.savedAt || Date.now() }); } };
+addEventListener('beforeunload', flushAll);
+addEventListener('pagehide', flushAll);
+addEventListener('blur', () => { if (dirty) commitEditor(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushAll(); });
+document.addEventListener('freeze', flushAll);
 
 /* ============ toolbar ============ */
 let lastRange = null;
@@ -1489,7 +1558,7 @@ async function openSync(tab = 'backup', courseId = '') {
   await modal({
     title: 'Backup & sync', wide: true,
     html: `
-<div class="sec"><h4>${ico('down')} Backup file</h4><p>Saves every course and note to a .json file. Last backup: <b>${last}</b>.</p><div class="row"><button class="btn pri" id="sbExport">${ico('down')}Export backup</button><button class="btn" id="sbImport">${ico('up')}Import backup file</button></div></div>
+<div class="sec"><h4>${ico('down')} Backup file</h4><p>Saves every course and note to a .json file. Last backup: <b>${last}</b>.</p><div class="row"><button class="btn pri" id="sbExport">${ico('down')}Export backup</button><button class="btn" id="sbImport">${ico('up')}Import backup file</button>${canFile ? `<button class="btn" id="sbAuto">${ico('file')}${fileHandle ? 'Auto-save file: on' : 'Auto-save to a file…'}</button>` : ''}</div></div>
 <div class="sec"><h4>${ico('phone')} Send to phone with a link</h4><p>Creates a link containing your notes. Open it on your phone (in the installed app's browser) and the notes import automatically – nothing is uploaded anywhere.</p>
 <div class="row"><select id="sbScope" style="flex:1;min-width:180px;height:42px;border-radius:10px;border:1px solid var(--line);background:var(--panel);padding:0 10px"><option value="">All courses</option>${S.courses.map(c => `<option value="${c.id}" ${c.id === courseId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select><button class="btn blue" id="sbMake">${ico('share')}Create link</button></div>
 <div id="sbOut" hidden><label>Link<textarea id="sbLink" readonly></textarea></label><div class="row"><button class="btn pri" id="sbCopy">${ico('copy')}Copy link</button><button class="btn" id="sbShare" hidden>${ico('share')}Share…</button><button class="btn" id="sbCode">${ico('copy')}Copy code only</button></div><p id="sbInfo"></p><div class="qr" id="sbQR" hidden></div></div></div>
@@ -1498,6 +1567,7 @@ async function openSync(tab = 'backup', courseId = '') {
       const g = s => bg.querySelector(s);
       g('#sbExport').onclick = exportBackup;
       g('#sbImport').onclick = () => $('#fileBackup').click();
+      g('#sbAuto')?.addEventListener('click', () => { bg.remove(); openSettings(); });
       g('#sbMake').onclick = async () => {
         const data = JSON.stringify(backupObj(g('#sbScope').value || undefined));
         const code = await compress(data); const link = appBase() + '#import=' + code;
@@ -1532,10 +1602,15 @@ function openSettings() {
     html: `<label>App name<input type="text" id="stName" value="${esc(S.settings.appName)}"></label>
 <label>Theme<select id="stTheme"><option value="dark">Night (dark)</option><option value="light">Day (light)</option></select></label>
 <label>Hosted app address for phone links (optional)<input type="url" id="stBase" value="${esc(S.settings.shareBase)}" placeholder="e.g. https://yourname.github.io/webnotes/"></label>
-<div class="sec"><h4>Storage on this device</h4><div class="meter"><i style="width:${pct.toFixed(1)}%"></i></div><p>${(used / 1024 / 1024).toFixed(2)} MB used of about 5 MB browser storage · ${S.courses.length} courses · ${S.notes.length} notes. Images use the most space.</p></div>
+<div class="sec"><h4>Storage on this device</h4><div class="meter"><i style="width:${pct.toFixed(1)}%"></i></div><p>${(used / 1024 / 1024).toFixed(2)} MB used of about 5 MB · ${S.courses.length} courses · ${S.notes.length} notes · last saved ${lastSavedAt ? fmtAgo(lastSavedAt) : '–'}.</p><p>Notes are saved for <b>${esc(location.host || 'this file')}</b> in this browser, with a second copy kept in the browser's database. Protected from automatic clean-up: <b id="stPersist">checking…</b></p><p style="font-size:12.5px">If notes vanish after closing the browser: don't use a private/incognito window or an app's built-in browser (WhatsApp, Gmail…), always open the same address, and turn off “clear cookies and site data when you close the browser”.</p></div>
+${canFile ? `<div class="sec"><h4>${ico('file')} Auto-save to a file on this computer</h4><p>Pick a file once (e.g. in your OneDrive or Google Drive folder). Every change is written to it, so your notes survive even if the browser's data is cleared.</p><div class="row">${fileHandle ? `<button class="btn" id="stFileRe">Reconnect</button><button class="btn" id="stFileRestore">Restore from file</button><button class="btn danger" id="stFileOff">Disconnect</button>` : `<button class="btn pri" id="stFile">${ico('file')}Choose auto-save file</button>`}</div></div>` : ''}
 <div class="sec"><h4>Danger zone</h4><div class="row"><button class="btn danger" id="stWipe">${ico('trash')}Erase all data</button></div></div>`,
     buttons: [{ label: 'Cancel', value: null }, { label: 'Save', cls: 'pri', value: bg => ({ n: bg.querySelector('#stName').value.trim(), t: bg.querySelector('#stTheme').value, b: bg.querySelector('#stBase').value.trim() }) }],
-    onMount: bg => { bg.querySelector('#stTheme').value = S.settings.theme; bg.querySelector('#stWipe').onclick = async () => { if (await confirmBox('Erase everything?', 'All courses, notes and trash on this device will be deleted. Export a backup first if unsure.', 'Erase all', true)) { const keep = S.settings; S = blank(); S.settings = { ...keep, lastBackup: 0 }; persist(); document.querySelector('.modal-bg')?.remove(); boot(); toast('All data erased'); } }; }
+    onMount: bg => {
+      navigator.storage?.persisted?.().then(p => { const el = bg.querySelector('#stPersist'); if (el) el.textContent = p ? 'yes' : 'not yet (the browser decides; installing the app usually turns it on)'; }).catch(() => { });
+      const on = (id, fn) => { const el = bg.querySelector(id); if (el) el.onclick = async () => { await fn(); bg.remove(); openSettings(); }; };
+      on('#stFile', chooseAutoFile); on('#stFileRe', reconnectAutoFile); on('#stFileRestore', restoreFromAutoFile); on('#stFileOff', disconnectAutoFile);
+      bg.querySelector('#stTheme').value = S.settings.theme; bg.querySelector('#stWipe').onclick = async () => { if (await confirmBox('Erase everything?', 'All courses, notes and trash on this device will be deleted. Export a backup first if unsure.', 'Erase all', true)) { const keep = S.settings; S = blank(); S.settings = { ...keep, lastBackup: 0 }; persist(); document.querySelector('.modal-bg')?.remove(); boot(); toast('All data erased'); } }; }
   }).then(v => { if (!v) return; S.settings.appName = v.n || 'WebNotes'; S.settings.theme = v.t; S.settings.shareBase = v.b; persist(); applySettings(); toast('Settings saved', 'ok'); });
 }
 $('#btnSettings').onclick = openSettings; $('#btnSettings2').onclick = openSettings;
@@ -1581,17 +1656,32 @@ function boot() {
   if (small && !S.ui.noteId) setView('notes');
   fitZoom();
 }
-S = load() || (location.hash.startsWith('#import=') ? blank() : seed());
-persist();
-boot();
-document.fonts?.ready.then(() => { if (mode === 'pages' && curNote()) { reflow(); updateStats(); } });
+function showFreshBanner() {
+  if (!freshStart || $('#freshBanner')) return;
+  const b = document.createElement('div'); b.className = 'banner'; b.id = 'freshBanner';
+  b.innerHTML = `<b>New here, or did your notes disappear? You can bring them back from a backup.</b>${fileHandle ? '<button class="btn pri" id="fbFile">Restore from auto-save file</button>' : ''}<button class="btn" id="fbImport">${ico('up')}Import backup file</button><button class="btn" id="fbClose" aria-label="Dismiss">${ico('x')}</button>`;
+  wrap.prepend(b);
+  $('#fbImport').onclick = () => $('#fileBackup').click();
+  $('#fbFile')?.addEventListener('click', async () => { await restoreFromAutoFile(); b.remove(); });
+  $('#fbClose').onclick = () => b.remove();
+}
+(async () => {
+  const d = await loadAll();
+  if (d) S = d;
+  else { freshStart = true; S = location.hash.startsWith('#import=') ? blank() : seed(); }
+  persist(); boot();
+  await initAutoFile();
+  showFreshBanner();
+  document.fonts?.ready.then(() => { if (mode === 'pages' && curNote()) { reflow(); updateStats(); } });
+  checkHashImport(); addEventListener('hashchange', checkHashImport);
+})();
+$('#fileState').onclick = () => fileState === 'ok' ? toast('Every change is also being saved to your auto-save file', 'ok') : reconnectAutoFile();
 
 // auto-import from a phone link
 async function checkHashImport() {
   const h = location.hash;
   if (h.startsWith('#import=')) { const code = h.slice(8); try { history.replaceState(null, '', location.pathname + location.search); } catch { } await importFromCode(code); }
 }
-checkHashImport(); addEventListener('hashchange', checkHashImport);
 }
 </script>
 </body>

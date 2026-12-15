@@ -1,5 +1,5 @@
 // WebNotes service worker – makes the app work offline after the first visit.
-const VERSION = 'webnotes-v2';
+const VERSION = 'webnotes-v3';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
